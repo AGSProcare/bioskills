@@ -22,7 +22,8 @@ concurrency:
 
 env:
   UPSTREAM_REPO: BuilderIO/skills
-  SYNC_BRANCH: automation/sync-upstream
+  # One branch per upstream SHA: the repo ruleset blocks force-push and deletion.
+  SYNC_BRANCH_PREFIX: automation/sync-upstream-
 
 jobs:
   sync:
@@ -45,15 +46,23 @@ jobs:
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
           git fetch --no-tags upstream main
-          echo "upstream_sha=$(git rev-parse upstream/main)" >> "$GITHUB_OUTPUT"
+          upstream_sha="$(git rev-parse upstream/main)"
+          sync_branch="$SYNC_BRANCH_PREFIX${upstream_sha:0:7}"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "sync_branch=$sync_branch" >> "$GITHUB_OUTPUT"
 
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "Fork already contains upstream main." >> "$GITHUB_STEP_SUMMARY"
             echo "status=current" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if git ls-remote --exit-code --heads origin "$sync_branch" >/dev/null; then
+            echo "\`$sync_branch\` already exists; this upstream SHA was already proposed." >> "$GITHUB_STEP_SUMMARY"
+            echo "status=current" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-          git checkout -B "$SYNC_BRANCH"
+          git checkout -b "$sync_branch"
           if ! git merge --no-ff --no-commit upstream/main; then
             unresolved=()
             while IFS= read -r -d '' f; do
@@ -134,6 +143,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+          SYNC_BRANCH: ${{ steps.merge.outputs.sync_branch }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
@@ -141,7 +151,7 @@ jobs:
           short="${UPSTREAM_SHA:0:7}"
           git commit -q -m "Merge $UPSTREAM_REPO main ($short) into fork" \
             -m "Automated weekly sync. Fork version pins re-applied with npm run fix:pins."
-          git push --force origin "$SYNC_BRANCH"
+          git push origin "$SYNC_BRANCH"
 
           title="Sync upstream $UPSTREAM_REPO ($short)"
           cat > "$RUNNER_TEMP/body.md" <<EOF
@@ -151,14 +161,16 @@ jobs:
           \`GITHUB_TOKEN\` don't trigger CI; close and reopen this PR to run it.
 
           Review the upstream changes before merging. Nothing merges on its own.
+          **Merge with a merge commit**, not squash or rebase, so the fork keeps upstream's
+          history and the next sync stays conflict-free.
           EOF
 
-          pr="$(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number // ""')"
-          if [ -n "$pr" ]; then
-            gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/body.md"
-            echo "Updated sync PR #$pr." >> "$GITHUB_STEP_SUMMARY"
-          elif gh pr create --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"; then
+          if gh pr create --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"; then
             echo "Opened a sync PR from \`$SYNC_BRANCH\`." >> "$GITHUB_STEP_SUMMARY"
+            # Close older sync PRs this one supersedes (branches stay; the ruleset blocks deletion).
+            gh pr list --state open --json number,headRefName \
+              --jq ".[] | select(.headRefName | startswith(\"$SYNC_BRANCH_PREFIX\")) | select(.headRefName != \"$SYNC_BRANCH\") | .number" |
+              while read -r old; do gh pr close "$old" --comment "Superseded by \`$SYNC_BRANCH\`."; done
           else
             # "Allow GitHub Actions to create pull requests" is off in repo settings.
             compare="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...$SYNC_BRANCH?expand=1"
