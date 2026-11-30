@@ -28,6 +28,9 @@ const requestedSource =
   defaultFrameworkPath;
 
 const destinationRoot = path.join(repoRoot, "skills");
+// Turn Into App is also listed on its own in Anthropic's plugin directory, from
+// this plugin folder, so the folder carries its own copy of the skill.
+const turnIntoAppPluginSkill = "plugins/turn-into-app/skills/turn-into-app";
 const publicDocOverlays = new Set(["README.md"]);
 
 function hasSkill(dir) {
@@ -42,6 +45,7 @@ function resolveSources(sourcePath) {
       visualPlan: path.join(source, "visual-plan"),
       visualRecap: path.join(source, "visual-recap"),
       visualEdit: path.join(source, "visual-edit"),
+      remix: path.join(source, "remix"),
       an: path.join(source, "an"),
       turnIntoApp: path.join(source, "turn-into-app"),
     },
@@ -50,6 +54,7 @@ function resolveSources(sourcePath) {
       visualPlan: path.join(source, "skills", "visual-plan"),
       visualRecap: path.join(source, "skills", "visual-recap"),
       visualEdit: path.join(source, "skills", "visual-edit"),
+      remix: path.join(source, "skills", "remix"),
       an: path.join(source, "skills", "an"),
       turnIntoApp: path.join(source, "skills", "turn-into-app"),
     },
@@ -67,6 +72,10 @@ function resolveSources(sourcePath) {
         source,
         ".agents/plugins/agent-native-design/skills/visual-edit",
       ),
+      remix: path.join(
+        source,
+        ".agents/plugins/agent-native-design/skills/remix",
+      ),
       an: path.join(source, ".agents/plugins/agent-native/skills/an"),
       turnIntoApp: path.join(
         source,
@@ -78,6 +87,7 @@ function resolveSources(sourcePath) {
       visualPlan: path.join(source, "skills", "visual-plans"),
       visualRecap: path.join(source, "skills", "visual-recap"),
       visualEdit: path.join(source, "skills", "visual-edit"),
+      remix: path.join(source, "skills", "remix"),
       an: path.join(source, "skills", "an"),
       turnIntoApp: path.join(source, "skills", "turn-into-app"),
     },
@@ -89,6 +99,7 @@ function resolveSources(sourcePath) {
       hasSkill(candidate.visualPlan) &&
       hasSkill(candidate.visualRecap) &&
       hasSkill(candidate.visualEdit) &&
+      hasSkill(candidate.remix) &&
       hasSkill(candidate.turnIntoApp),
   );
 
@@ -96,12 +107,12 @@ function resolveSources(sourcePath) {
     const checked = candidates
       .map(
         (candidate) =>
-          `- ${candidate.label}: ${candidate.an}, ${candidate.visualPlan}, ${candidate.visualRecap}, ${candidate.visualEdit}, and ${candidate.turnIntoApp}`,
+          `- ${candidate.label}: ${candidate.an}, ${candidate.visualPlan}, ${candidate.visualRecap}, ${candidate.visualEdit}, ${candidate.remix}, and ${candidate.turnIntoApp}`,
       )
       .join("\n");
 
     throw new Error(
-      `Could not find an, visual-plan, visual-recap, visual-edit, and turn-into-app skills from ${source}.\nChecked:\n${checked}`,
+      `Could not find an, visual-plan, visual-recap, visual-edit, remix, and turn-into-app skills from ${source}.\nChecked:\n${checked}`,
     );
   }
 
@@ -139,8 +150,11 @@ function decodeStaticTemplateLiteral(content, source) {
   return content.replace(/\\([\\`$])/g, "$1");
 }
 
-async function copySkill(name, sourceDir) {
-  const destination = path.join(destinationRoot, name);
+async function copySkill(
+  name,
+  sourceDir,
+  destination = path.join(destinationRoot, name),
+) {
   const preservedDocs = [];
 
   for (const rel of publicDocOverlays) {
@@ -210,8 +224,11 @@ async function listFiles(dir, prefix = "") {
   return out.sort();
 }
 
-async function assertSkillCurrent(name, sourceDir) {
-  const destination = path.join(destinationRoot, name);
+async function assertSkillCurrent(
+  name,
+  sourceDir,
+  destination = path.join(destinationRoot, name),
+) {
   if (!existsSync(destination)) {
     throw new Error(`${name} is missing at ${destination}`);
   }
@@ -259,14 +276,26 @@ try {
     await assertSkillCurrent("visual-plan", sources.visualPlan);
     await assertSkillCurrent("visual-recap", sources.visualRecap);
     await assertSkillCurrent("visual-edit", sources.visualEdit);
+    await assertSkillCurrent("remix", sources.remix);
     await assertSkillCurrent("turn-into-app", sources.turnIntoApp);
+    await assertSkillCurrent(
+      turnIntoAppPluginSkill,
+      sources.turnIntoApp,
+      path.join(repoRoot, turnIntoAppPluginSkill),
+    );
     await assertGeneratedSkillCurrent("rewind", rewind);
   } else {
     await copySkill("an", sources.an);
     await copySkill("visual-plan", sources.visualPlan);
     await copySkill("visual-recap", sources.visualRecap);
     await copySkill("visual-edit", sources.visualEdit);
+    await copySkill("remix", sources.remix);
     await copySkill("turn-into-app", sources.turnIntoApp);
+    await copySkill(
+      turnIntoAppPluginSkill,
+      sources.turnIntoApp,
+      path.join(repoRoot, turnIntoAppPluginSkill),
+    );
     await copyGeneratedSkill("rewind", rewind);
   }
 } catch (error) {
