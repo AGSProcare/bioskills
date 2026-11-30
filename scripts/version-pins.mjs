@@ -2,7 +2,12 @@
 export const PINS = {
   "@agent-native/core": "0.198.8",
   "@agent-native/skills": "0.3.20",
+  "@dnd-kit/core": "6.3.1",
+  "@dnd-kit/sortable": "10.0.0",
   ccusage: "20.0.26",
+  diff: "9.0.0",
+  playwright: "1.65.1",
+  shadcn: "4.23.1",
   skills: "1.7.0",
 };
 

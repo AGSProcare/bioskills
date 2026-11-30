@@ -1,0 +1,194 @@
+name: Sync upstream BuilderIO/skills
+
+# Weekly: merge BuilderIO/skills main into a review branch, re-apply the fork's
+# version pins, run every check, and open a PR. Never merges on its own.
+# The run fails (details in the job summary) when a human is needed:
+# conflicts outside skills/ and plugins/ (where the fork only differs by pins),
+# upstream workflow changes (GITHUB_TOKEN can't push them, and they need review),
+# failing checks, or a PR the token isn't allowed to open.
+
+on:
+  schedule:
+    - cron: "0 15 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: BuilderIO/skills
+  # One branch per upstream SHA: the repo ruleset blocks force-push and deletion.
+  SYNC_BRANCH_PREFIX: automation/sync-upstream-
+
+jobs:
+  sync:
+    if: github.repository == 'AGSProcare/bioskills'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          git fetch --no-tags upstream main
+          upstream_sha="$(git rev-parse upstream/main)"
+          sync_branch="$SYNC_BRANCH_PREFIX${upstream_sha:0:7}"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "sync_branch=$sync_branch" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Fork already contains upstream main." >> "$GITHUB_STEP_SUMMARY"
+            echo "status=current" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "$sync_branch" >/dev/null; then
+            echo "\`$sync_branch\` already exists; this upstream SHA was already proposed." >> "$GITHUB_STEP_SUMMARY"
+            echo "status=current" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git checkout -b "$sync_branch"
+          if ! git merge --no-ff --no-commit upstream/main; then
+            unresolved=()
+            while IFS= read -r -d '' f; do
+              case "$f" in
+                skills/*|plugins/*)
+                  # Fork edits here are pin-only: take upstream, re-pin below.
+                  if git cat-file -e "upstream/main:$f" 2>/dev/null; then
+                    git checkout --theirs -- "$f" && git add -- "$f"
+                  else
+                    git rm -q -- "$f"
+                  fi
+                  ;;
+                *) unresolved+=("$f") ;;
+              esac
+            done < <(git diff -z --name-only --diff-filter=U)
+            if [ "${#unresolved[@]}" -gt 0 ]; then
+              {
+                echo "Merge conflicts outside skills/ and plugins/ need a human:"
+                printf -- '- `%s`\n' "${unresolved[@]}"
+              } > "$RUNNER_TEMP/problem.md"
+              echo "status=blocked" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          # Exits 1 if unknown @latest packages remain; the checks step reports them.
+          npm run fix:pins || true
+          git add -A
+
+          changed_workflows="$(git diff --cached --name-only HEAD -- .github/workflows)"
+          if [ -n "$changed_workflows" ]; then
+            {
+              echo "Upstream changed workflow files. GITHUB_TOKEN can't push these, and they"
+              echo "need a security review against the fork hardening. Sync by hand:"
+              echo "$changed_workflows" | sed 's/^/- `/; s/$/`/'
+            } > "$RUNNER_TEMP/problem.md"
+            echo "status=blocked" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "status=merged" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        if: steps.merge.outputs.status == 'merged'
+        with:
+          repository: BuilderIO/agent-native
+          ref: main
+          path: .agent-native-source
+
+      - name: Run checks
+        id: checks
+        if: steps.merge.outputs.status == 'merged'
+        continue-on-error: true
+        env:
+          AGENT_NATIVE_FRAMEWORK_PATH: ${{ runner.temp }}/agent-native-source
+        run: |
+          set -o pipefail
+          # Move it out of the repo so check:hardening doesn't scan it.
+          mv .agent-native-source "$AGENT_NATIVE_FRAMEWORK_PATH"
+          # Agent Native main often runs ahead of upstream's last skill sync; that
+          # drift is upstream's to fix, so it warns instead of blocking.
+          if ! npm run check:agent-native-skills; then
+            echo "::warning::Synced skills differ from Agent Native main (upstream hasn't re-synced yet)."
+          fi
+          if ! { npm run check:skills && npm run check:hardening && npm test; } 2>&1 | tee "$RUNNER_TEMP/checks.log"; then
+            {
+              echo "The merge worked but checks failed. Any new \`@latest\` package needs an exact"
+              echo "version in \`scripts/version-pins.mjs\`, then run \`npm run fix:pins\`."
+              echo
+              echo '```'
+              tail -n 40 "$RUNNER_TEMP/checks.log"
+              echo '```'
+            } > "$RUNNER_TEMP/problem.md"
+            exit 1
+          fi
+
+      - name: Push sync branch and open PR
+        if: steps.merge.outputs.status == 'merged' && steps.checks.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+          SYNC_BRANCH: ${{ steps.merge.outputs.sync_branch }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          short="${UPSTREAM_SHA:0:7}"
+          git commit -q -m "Merge $UPSTREAM_REPO main ($short) into fork" \
+            -m "Automated weekly sync. Fork version pins re-applied with npm run fix:pins."
+          git push origin "$SYNC_BRANCH"
+
+          title="Sync upstream $UPSTREAM_REPO ($short)"
+          cat > "$RUNNER_TEMP/body.md" <<EOF
+          Merges \`$UPSTREAM_REPO\` main at \`$UPSTREAM_SHA\` and re-applies the fork's version pins.
+
+          Frontmatter, fork-hardening, and \`npm test\` checks passed in the [sync run]($RUN_URL). PRs opened by
+          \`GITHUB_TOKEN\` don't trigger CI; close and reopen this PR to run it.
+
+          Review the upstream changes before merging. Nothing merges on its own.
+          **Merge with a merge commit**, not squash or rebase, so the fork keeps upstream's
+          history and the next sync stays conflict-free.
+          EOF
+
+          if gh pr create --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"; then
+            echo "Opened a sync PR from \`$SYNC_BRANCH\`." >> "$GITHUB_STEP_SUMMARY"
+            # Close older sync PRs this one supersedes (branches stay; the ruleset blocks deletion).
+            gh pr list --state open --json number,headRefName \
+              --jq ".[] | select(.headRefName | startswith(\"$SYNC_BRANCH_PREFIX\")) | select(.headRefName != \"$SYNC_BRANCH\") | .number" |
+              while read -r old; do gh pr close "$old" --comment "Superseded by \`$SYNC_BRANCH\`."; done
+          else
+            # "Allow GitHub Actions to create pull requests" is off in repo settings.
+            compare="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...$SYNC_BRANCH?expand=1"
+            echo "Sync branch pushed, but this token can't open PRs. Open it here: $compare" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Open the sync PR manually: $compare"
+            exit 1
+          fi
+
+      - name: Report problems
+        if: steps.merge.outputs.status == 'blocked' || (steps.merge.outputs.status == 'merged' && steps.checks.outcome != 'success')
+        env:
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+        run: |
+          {
+            echo "## Upstream sync stopped"
+            echo "\`$UPSTREAM_REPO\` main at \`$UPSTREAM_SHA\` was not merged."
+            echo
+            cat "$RUNNER_TEMP/problem.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Upstream sync needs attention; see the job summary."
+          exit 1
